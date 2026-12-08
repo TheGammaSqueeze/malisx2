@@ -101,6 +101,8 @@ slab_create(struct mali_bo_pool *pool, uint64_t min_size,
       .size = MAX2(pool->slab_size, align64(min_size, 4096)),
       .flags = pool->flags,
       .mem_class = pool->mem_class,
+      .use = pool->mem_class == MALI_KBASE_MEM_CLASS_PROGRAM ? MALI_KBASE_USE_SHADER_CODE
+                                                             : MALI_KBASE_USE_PIPELINE_DESC,
       .cpu_map = true,
    };
    enum mali_kbase_result r = mali_kbase_alloc(pool->kb, &info, &slab->bo);

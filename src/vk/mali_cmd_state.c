@@ -278,6 +278,7 @@ MALI_PER_ARCH(cmd_tls_buffer)(struct mali_cmd_buffer *cmd, uint32_t tls_size)
       struct mali_cmd_slab *s = calloc(1, sizeof(*s));
       const struct mali_kbase_alloc_info ai = {
          .size = total,
+         .use = MALI_KBASE_USE_COMMANDS,
          .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_TLS),
          .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL_TLS,
       };

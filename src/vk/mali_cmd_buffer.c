@@ -72,6 +72,7 @@ slab_new(struct mali_device *dev, uint64_t size, bool recycle)
       .size = size,
       .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_DEVICE_UNCACHED),
       .mem_class = MALI_KBASE_MEM_CLASS_COMMAND_ALLOCATOR,
+      .use = MALI_KBASE_USE_COMMANDS,
    };
    if (mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
       free(s);

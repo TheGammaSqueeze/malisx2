@@ -168,6 +168,7 @@ mali_AllocateMemory(VkDevice _device, const VkMemoryAllocateInfo *pAllocateInfo,
       result = import_dmabuf(dev, mem, fd_info->fd);
    } else {
       struct mali_kbase_alloc_info ai = {.size = mem->vk.size};
+      ai.use = MALI_KBASE_USE_APP;
       mali_memory_type_kbase_flags(pdev, type, &ai.flags, &ai.mem_class);
       enum mali_kbase_result r = mali_kbase_alloc(dev->kbase, &ai, &mem->bo);
       result = r == MALI_KBASE_SUCCESS ?

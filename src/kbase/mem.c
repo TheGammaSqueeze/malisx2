@@ -21,6 +21,7 @@
  *   the region KERNEL_SYNC; otherwise DC CVAC / DC CIVAC from user space.
  */
 
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -229,9 +230,85 @@ jm_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info, uint64
    return r;
 }
 
+/* Accounting: bytes held per use by this process, and a log line each time
+ * the sum has moved by 32 MiB since the last one. The tiler heap is counted
+ * at the size it was created with; the kernel grows it on its own, so the
+ * line also carries the kernel's total for the whole GPU. */
+static uint64_t kb_use_bytes[MALI_KBASE_USE_COUNT];
+static uint64_t kb_use_logged;
+
+uint64_t
+mali_kbase_mem_use_bytes(enum mali_kbase_mem_use use)
+{
+   return use < MALI_KBASE_USE_COUNT
+             ? __atomic_load_n(&kb_use_bytes[use], __ATOMIC_RELAXED)
+             : 0;
+}
+
+static void
+kb_use_log(struct mali_kbase *kb)
+{
+   uint64_t v[MALI_KBASE_USE_COUNT], sum = 0;
+
+   for (unsigned i = 0; i < MALI_KBASE_USE_COUNT; i++) {
+      v[i] = __atomic_load_n(&kb_use_bytes[i], __ATOMIC_RELAXED);
+      sum += v[i];
+   }
+
+   const uint64_t last = __atomic_load_n(&kb_use_logged, __ATOMIC_RELAXED);
+   const uint64_t moved = sum > last ? sum - last : last - sum;
+
+   if (moved < (32ull << 20))
+      return;
+   __atomic_store_n(&kb_use_logged, sum, __ATOMIC_RELAXED);
+
+   unsigned long long kernel_total = 0;
+   FILE *f = fopen("/sys/class/misc/mali0/device/total_gpu_mem", "r");
+
+   if (f) {
+      if (fscanf(f, "%llu", &kernel_total) != 1)
+         kernel_total = 0;
+      fclose(f);
+   }
+
+#define KB_MB(x) ((unsigned)((x) >> 20))
+   KB_LOG(kb,
+          "mem: %u MB held: app %u, shader code %u, pipeline descriptors %u, "
+          "descriptor pools %u, commands %u, tiler heap at creation %u, queue %u, "
+          "other %u; kernel total for the GPU %u MB",
+          KB_MB(sum), KB_MB(v[MALI_KBASE_USE_APP]), KB_MB(v[MALI_KBASE_USE_SHADER_CODE]),
+          KB_MB(v[MALI_KBASE_USE_PIPELINE_DESC]), KB_MB(v[MALI_KBASE_USE_DESCRIPTORS]),
+          KB_MB(v[MALI_KBASE_USE_COMMANDS]), KB_MB(v[MALI_KBASE_USE_TILER_HEAP]),
+          KB_MB(v[MALI_KBASE_USE_QUEUE]), KB_MB(v[MALI_KBASE_USE_OTHER]),
+          KB_MB((uint64_t)kernel_total));
+#undef KB_MB
+}
+
+static enum mali_kbase_result
+kb_alloc_region(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info,
+                struct mali_kbase_bo *bo);
+
 enum mali_kbase_result
 mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info,
                  struct mali_kbase_bo *bo)
+{
+   const enum mali_kbase_result r = kb_alloc_region(kb, info, bo);
+
+   if (r == MALI_KBASE_SUCCESS) {
+      bo->use = info->use < MALI_KBASE_USE_COUNT ? info->use : MALI_KBASE_USE_OTHER;
+      bo->use_bytes = bo->size;
+      if (info->commit_size && info->commit_size < bo->size)
+         bo->use_bytes = (info->commit_size + KB_PAGE_SIZE - 1) & ~((uint64_t)KB_PAGE_SIZE - 1);
+      __atomic_add_fetch(&kb_use_bytes[bo->use], bo->use_bytes, __ATOMIC_RELAXED);
+      kb_use_log(kb);
+   }
+
+   return r;
+}
+
+static enum mali_kbase_result
+kb_alloc_region(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info,
+                struct mali_kbase_bo *bo)
 {
    if (!kb || !info || !bo)
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
@@ -308,6 +385,7 @@ mali_kbase_alloc_program(struct mali_kbase *kb, uint64_t size, struct mali_kbase
       .flags = MALI_KBASE_FLAGS_PROGRAM,
       .mem_class = MALI_KBASE_MEM_CLASS_PROGRAM,
       .cpu_map = true,
+      .use = MALI_KBASE_USE_SHADER_CODE,
    };
    return mali_kbase_alloc(kb, &info, bo);
 }
@@ -361,6 +439,10 @@ mali_kbase_free(struct mali_kbase *kb, struct mali_kbase_bo *bo)
 {
    if (!kb || !bo || bo->size == 0)
       return;
+   if (bo->use_bytes) {
+      __atomic_sub_fetch(&kb_use_bytes[bo->use], bo->use_bytes, __ATOMIC_RELAXED);
+      kb_use_log(kb);
+   }
    if (kb->abandoned) {
       /* mali_kbase_abandon: the GPU may still use it. */
       memset(bo, 0, sizeof(*bo));

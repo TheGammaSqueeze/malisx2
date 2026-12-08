@@ -522,6 +522,7 @@ queue_setup_memory(struct mali_device *dev, struct mali_csf_queue *q)
     * can evaluate a blocked SYNC_WAIT. */
    const struct mali_kbase_alloc_info sync_info = {
       .size = 4096,
+      .use = MALI_KBASE_USE_QUEUE,
       .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_INTERNAL_CSF_EVENT),
       .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL,
    };
@@ -543,6 +544,7 @@ queue_setup_memory(struct mali_device *dev, struct mali_csf_queue *q)
     * readable, as CS_TILER_HEAP_INIT wants of buf_desc_va. */
    const struct mali_kbase_alloc_info heap_info = {
       .size = MALI_TILER_GEOM_BUF_SIZE + 64,
+      .use = MALI_KBASE_USE_TILER_HEAP,
       .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_DEVICE_UNCACHED),
       .mem_class = MALI_KBASE_MEM_CLASS_INTERNAL,
    };

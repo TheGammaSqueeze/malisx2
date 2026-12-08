@@ -67,6 +67,7 @@ slot_alloc(struct mali_jm_device *jd, struct mali_kbase_bo *bo)
 {
    const struct mali_kbase_alloc_info ai = {
       .size = MALI_JM_HEAP_SLOT_SIZE,
+      .use = MALI_KBASE_USE_TILER_HEAP,
       .commit_size = MALI_JM_HEAP_CHUNK,
       .extension_pages = MALI_JM_HEAP_CHUNK / KB_PAGE_SIZE,
       /* COHERENT_LOCAL (inner shareable on the GPU), as the kernel gives

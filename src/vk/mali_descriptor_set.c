@@ -586,6 +586,7 @@ MALI_PER_ARCH(CreateDescriptorPool)(VkDevice _device, const VkDescriptorPoolCrea
    if (slots) {
       const struct mali_kbase_alloc_info ai = {
          .size = slots * MALI_DESCRIPTOR_SIZE,
+         .use = MALI_KBASE_USE_DESCRIPTORS,
          .flags = mali_kbase_mem_same_va_policy(MALI_DESC_POOL_FLAGS),
          .mem_class = MALI_KBASE_MEM_CLASS_DESCRIPTOR_POOL,
       };

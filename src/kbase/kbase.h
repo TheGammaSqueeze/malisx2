@@ -440,7 +440,27 @@ struct mali_kbase_bo {
    uint64_t size;        /* va_pages * KB_PAGE_SIZE */
    uint64_t flags;       /* flags as the kernel returned them */
    uint32_t attrs;       /* MALI_KBASE_BO_* */
+   /* Accounting (mali_kbase_mem_use): what the allocation is for and the
+    * bytes it had backed when made. */
+   uint8_t use;
+   uint64_t use_bytes;
 };
+
+/* What an allocation is for, for the memory log. */
+enum mali_kbase_mem_use {
+   MALI_KBASE_USE_OTHER = 0,
+   MALI_KBASE_USE_APP,          /* vkAllocateMemory: images and buffers */
+   MALI_KBASE_USE_SHADER_CODE,  /* compiled shaders */
+   MALI_KBASE_USE_PIPELINE_DESC,
+   MALI_KBASE_USE_DESCRIPTORS,  /* descriptor pools */
+   MALI_KBASE_USE_COMMANDS,     /* command buffer memory */
+   MALI_KBASE_USE_TILER_HEAP,   /* bytes backed at creation; the kernel grows it */
+   MALI_KBASE_USE_QUEUE,
+   MALI_KBASE_USE_COUNT,
+};
+
+/* Bytes this process holds for a use, as of the last alloc or free. */
+uint64_t mali_kbase_mem_use_bytes(enum mali_kbase_mem_use use);
 
 struct mali_kbase_alloc_info {
    uint64_t size;              /* bytes of GPU VA; rounded up to pages */
@@ -449,6 +469,7 @@ struct mali_kbase_alloc_info {
    uint64_t flags;             /* KB_MEM_*, no group bits */
    enum mali_kbase_mem_class mem_class;
    uint64_t fixed_address;     /* only with KB_MEM_FIXED */
+   enum mali_kbase_mem_use use; /* accounting only */
    /* Non-SAME_VA memory with CPU access: also mmap it now (at offset = GPU
     * VA). SAME_VA memory is always mapped: that mmap is what gives it its
     * address. */

@@ -130,6 +130,7 @@ slab_new(struct mali_device *dev, uint64_t size, bool recycle)
       .size = size,
       .flags = mali_kbase_mem_same_va_policy(MALI_KBASE_FLAGS_DEVICE_UNCACHED),
       .mem_class = MALI_KBASE_MEM_CLASS_COMMAND_ALLOCATOR,
+      .use = MALI_KBASE_USE_COMMANDS,
    };
    if (mali_kbase_alloc(dev->kbase, &ai, &s->bo) != MALI_KBASE_SUCCESS) {
       free(s);
@@ -160,7 +161,22 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
          dev->free_slab_count++;
          s = NULL;
       }
+      /* Memory log: the free list each time it has grown by 4 MiB. */
+      static uint64_t logged_free_bytes;
+      uint64_t big = 0;
+#if PAN_ARCH < 9
+      big = dev->jm->free_big_slabs;
+#endif
+      const uint64_t free_bytes = big * MALI_CMD_BIG_SLAB_SIZE +
+                                  (dev->free_slab_count - big) * MALI_CMD_SLAB_SIZE;
+      const bool grown = free_bytes >= logged_free_bytes + (4ull << 20);
+      if (grown)
+         logged_free_bytes = free_bytes;
       simple_mtx_unlock(&dev->slab_lock);
+      if (grown)
+         mesa_logi("malisx2 mem: command slabs kept free: %u of 64 KiB, %u of 1 MiB, %u MB",
+                   (unsigned)(dev->free_slab_count - big), (unsigned)big,
+                   (unsigned)(free_bytes >> 20));
       if (!s)
          return;
    }
