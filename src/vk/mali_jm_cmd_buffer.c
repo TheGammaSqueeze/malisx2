@@ -62,6 +62,11 @@
 #include "mali_cmd_state.h"
 
 #include <stdalign.h>
+#include <stdio.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -89,6 +94,41 @@
  * standard ones at the head; at most this many big ones are kept. */
 #define MALI_CMD_BIG_SLAB_SIZE (1024 * 1024)
 #define MALI_CMD_FREE_BIG_SLABS_MAX 32
+
+/* The free list's limits: 512 slabs with 32 big ones among them (up to 62 MiB
+ * held for reuse), or 96 with 8 big ones (up to 13.5 MiB) on a console with
+ * under 1.5 GiB of RAM. There the memory kept free is memory the rest of the
+ * system swaps for: an RG DS Plus (1 GiB) reset at 43 MB available with 29 MiB
+ * of slabs sitting free. debug.malisx2.free_slabs=N,B sets both. */
+static unsigned free_slabs_max = MALI_CMD_FREE_SLABS_MAX;
+static unsigned free_big_slabs_max = MALI_CMD_FREE_BIG_SLABS_MAX;
+
+static void
+free_slab_limits_init(void)
+{
+   static bool done;
+
+   if (done)
+      return;
+   done = true;
+
+   const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+
+   if (pages > 0 && page > 0 && (uint64_t)pages * (uint64_t)page < (1536ull << 20)) {
+      free_slabs_max = 96;
+      free_big_slabs_max = 8;
+   }
+#ifdef __ANDROID__
+   char v[PROP_VALUE_MAX] = "";
+   unsigned n, b;
+
+   if (__system_property_get("debug.malisx2.free_slabs", v) > 0 &&
+       sscanf(v, "%u,%u", &n, &b) == 2) {
+      free_slabs_max = n;
+      free_big_slabs_max = MIN2(b, n);
+   }
+#endif
+}
 
 /* A slab of command memory: CPU and GPU read/write (the GPU writes job
  * headers back), CPU-uncached, written and never read by the CPU. */
@@ -145,10 +185,11 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
 {
    if (s->recycle) {
       simple_mtx_lock(&dev->slab_lock);
+      free_slab_limits_init();
 #if PAN_ARCH < 9
       if (s->bo.size != MALI_CMD_SLAB_SIZE) {
-         if (dev->jm->free_big_slabs < MALI_CMD_FREE_BIG_SLABS_MAX &&
-             dev->free_slab_count < MALI_CMD_FREE_SLABS_MAX) {
+         if (dev->jm->free_big_slabs < free_big_slabs_max &&
+             dev->free_slab_count < free_slabs_max) {
             list_addtail(&s->link, &dev->free_slabs);
             dev->free_slab_count++;
             dev->jm->free_big_slabs++;
@@ -156,7 +197,7 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
          }
       } else
 #endif
-      if (dev->free_slab_count < MALI_CMD_FREE_SLABS_MAX) {
+      if (dev->free_slab_count < free_slabs_max) {
          list_add(&s->link, &dev->free_slabs);
          dev->free_slab_count++;
          s = NULL;
