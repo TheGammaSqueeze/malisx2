@@ -287,12 +287,13 @@ stage_dump(const struct stage *st, const struct mali_shader *s)
       uint64_t sh;
       memcpy(&sh, st->stage_hash, sizeof(sh));
       const struct bi_gamma_ctime *bt = &bi_gamma_ctime;
-      char line[512];
+      char line[768];
       snprintf(line, sizeof(line),
                "%016" PRIx64 " %s sh=%016" PRIx64 " bytes=%u regs=%u fau=%u entry=%s spv=%zu total_us=%" PRId64
                " to_nir_us=%" PRId64 " pre_us=%" PRId64 " lower_us=%" PRId64 " post_us=%" PRId64
                " backend_us=%" PRId64 " late_us=%" PRId64 " loops=%u/%u/%u loop_us=%" PRId64
-               "/%" PRId64 "/%" PRId64 " nir_in=%u nir_backend=%u",
+               "/%" PRId64 "/%" PRId64 " nir_in=%u nir_backend=%u ra_us=%" PRId64
+               " ra_attempts=%u ra_nodes=%u ra_demand=%u",
                key, sname, sh, s->bin_size, s->info.work_reg_count, s->fau.total_count,
                st->info->pName, size, st->duration_ns / 1000, ct->to_nir_ns / 1000,
                ct->preprocess_ns / 1000,
@@ -300,7 +301,8 @@ stage_dump(const struct stage *st, const struct mali_shader *s)
                ct->postprocess_ns / 1000,
                ct->backend_ns / 1000, bt->late_ns / 1000, bt->rounds[0], bt->rounds[1],
                bt->rounds[2], bt->loop_ns[0] / 1000, bt->loop_ns[1] / 1000,
-               bt->loop_ns[2] / 1000, ct->nir_in, ct->nir_backend);
+               bt->loop_ns[2] / 1000, ct->nir_in, ct->nir_backend, bt->ra_ns / 1000,
+               bt->ra_attempts, bt->ra_nodes, bt->ra_demand);
       fprintf(f, "%s\n", line);
       mesa_logi("malisx2 ctime: %s", line);
       fclose(f);

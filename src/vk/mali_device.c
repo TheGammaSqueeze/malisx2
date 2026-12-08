@@ -267,6 +267,22 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
       __system_property_get("debug.malisx2.reduced_ra", r);
 #endif
       bi_gamma_skip_reduced_ra = r[0] != '1';
+      char t[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.spill_target", t);
+#endif
+      if (t[0])
+         bi_gamma_spill_target = (unsigned)strtoul(t, NULL, 0);
+      char rb[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.ra_batch", rb);
+#endif
+      bi_gamma_ra_batch = rb[0] != '0';
+      char mp[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.direct_mem_phi", mp);
+#endif
+      bi_gamma_direct_mem_phi = mp[0] != '0';
       char b[PROP_VALUE_MAX] = "";
 #ifdef __ANDROID__
       __system_property_get("debug.malisx2.bifrost", b);
