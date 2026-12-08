@@ -277,7 +277,8 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
 #ifdef __ANDROID__
       __system_property_get("debug.malisx2.ra_batch", rb);
 #endif
-      bi_gamma_ra_batch = rb[0] != '0';
+      if (rb[0])
+         bi_gamma_ra_batch = (unsigned)strtoul(rb, NULL, 0);
       char mp[PROP_VALUE_MAX] = "";
 #ifdef __ANDROID__
       __system_property_get("debug.malisx2.direct_mem_phi", mp);
