@@ -1,0 +1,248 @@
+From ba8077f56920fb9c595372c018c8e6d1f457d096 Mon Sep 17 00:00:00 2001
+From: TheGammaSqueeze <thegammasqueeze@gmail.com>
+Date: Tue, 8 Dec 2026 04:27:25 +0000
+Subject: [PATCH] bifrost: shorter 3DS shader compiles on the G52
+
+Caps the three NIR optimisation loops (2/1/1 rounds by default, debug.malisx2.opt_rounds),
+skips the reduced register allocation attempt when the register demand cannot fit it,
+lets debug.malisx2.bifrost add bifrost debug flags, and times each NIR pass and the
+optimisation loops for the malisx2 shader report.
+---
+ src/compiler/nir/nir.c                      | 30 +++++++++++++++++++++
+ src/compiler/nir/nir.h                      | 15 +++++++++++
+ src/panfrost/compiler/bifrost/bi_debug.c    |  4 ++-
+ src/panfrost/compiler/bifrost/bi_debug.h    |  1 +
+ src/panfrost/compiler/bifrost/bi_ra.c       | 13 +++++++--
+ src/panfrost/compiler/bifrost/bifrost_nir.c | 17 +++++++++++-
+ src/panfrost/compiler/bifrost/bifrost_nir.h | 13 +++++++++
+ 7 files changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/src/compiler/nir/nir.c b/src/compiler/nir/nir.c
+index 4d8b14c..ccd3be7 100644
+--- a/src/compiler/nir/nir.c
++++ b/src/compiler/nir/nir.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "nir.h"
++#include "util/os_time.h"
+ #include <assert.h>
+ #include <limits.h>
+ #include <math.h>
+@@ -4113,3 +4114,32 @@ nir_def_instr_noninline(const nir_def *def)
+    /* Wrapper for Rust bindgen */
+    return nir_def_instr_const(def);
+ }
++
++/* GammaOS pass timing, see nir.h. */
++__thread bool nir_gamma_pass_on;
++__thread struct nir_gamma_pass_entry nir_gamma_passes[NIR_GAMMA_PASSES];
++
++int64_t
++nir_gamma_pass_begin(void)
++{
++   return nir_gamma_pass_on ? os_time_get_nano() : 0;
++}
++
++void
++nir_gamma_pass_end(const char *name, int64_t t0)
++{
++   if (!nir_gamma_pass_on)
++      return;
++   const int64_t ns = os_time_get_nano() - t0;
++   unsigned i = (unsigned)(((uintptr_t)name >> 3) % NIR_GAMMA_PASSES);
++   for (unsigned n = 0; n < NIR_GAMMA_PASSES; n++, i = (i + 1) % NIR_GAMMA_PASSES) {
++      struct nir_gamma_pass_entry *e = &nir_gamma_passes[i];
++      if (!e->name)
++         e->name = name;
++      if (e->name == name) {
++         e->ns += ns;
++         e->calls++;
++         return;
++      }
++   }
++}
+diff --git a/src/compiler/nir/nir.h b/src/compiler/nir/nir.h
+index 6a7a5f8..dd82eb1 100644
+--- a/src/compiler/nir/nir.h
++++ b/src/compiler/nir/nir.h
+@@ -5352,8 +5352,22 @@ should_print_nir(UNUSED nir_shader *shader)
+ }
+ #endif /* NDEBUG */
+ 
++/* GammaOS pass timing (azcold investigation): off unless the driver turns
++ * nir_gamma_pass_on on for the current thread. */
++extern __thread bool nir_gamma_pass_on;
++int64_t nir_gamma_pass_begin(void);
++void nir_gamma_pass_end(const char *name, int64_t t0);
++struct nir_gamma_pass_entry {
++   const char *name;
++   int64_t ns;
++   unsigned calls;
++};
++#define NIR_GAMMA_PASSES 512
++extern __thread struct nir_gamma_pass_entry nir_gamma_passes[NIR_GAMMA_PASSES];
++
+ #define _PASS(pass, nir, do_pass)                                       \
+    do {                                                                 \
++      const int64_t _gamma_t0 = nir_gamma_pass_begin();                 \
+       if (should_skip_nir(#pass)) {                                     \
+          printf("skipping %s\n", #pass);                                \
+          break;                                                         \
+@@ -5370,6 +5384,7 @@ should_print_nir(UNUSED nir_shader *shader)
+       if (NIR_DEBUG(SERIALIZE)) {                                       \
+          nir_shader_serialize_deserialize(nir);                         \
+       }                                                                 \
++      nir_gamma_pass_end(#pass, _gamma_t0);                             \
+    } while (0)
+ 
+ #define NIR_STRINGIZE_INNER(x) #x
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.c b/src/panfrost/compiler/bifrost/bi_debug.c
+index 6e99189..d016b42 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.c
++++ b/src/panfrost/compiler/bifrost/bi_debug.c
+@@ -37,10 +37,12 @@ DEBUG_GET_ONCE_FLAGS_OPTION(bifrost_debug, "BIFROST_MESA_DEBUG",
+                             bifrost_debug_options, 0)
+ 
+ unsigned bifrost_debug = 0;
++/* GammaOS: flags the driver adds (debug.malisx2.bifrost), azcold tests. */
++unsigned bi_gamma_debug_or = 0;
+ 
+ void
+ bifrost_init_debug_options() {
+-   bifrost_debug = debug_get_option_bifrost_debug();
++   bifrost_debug = debug_get_option_bifrost_debug() | bi_gamma_debug_or;
+ }
+ 
+ uint32_t
+diff --git a/src/panfrost/compiler/bifrost/bi_debug.h b/src/panfrost/compiler/bifrost/bi_debug.h
+index 3360e23..7638f55 100644
+--- a/src/panfrost/compiler/bifrost/bi_debug.h
++++ b/src/panfrost/compiler/bifrost/bi_debug.h
+@@ -34,6 +34,7 @@ extern "C" {
+ #define BIFROST_DBG_DEBUGINFO 0x20000
+ 
+ extern unsigned bifrost_debug;
++extern unsigned bi_gamma_debug_or;
+ 
+ void bifrost_init_debug_options(void);
+ 
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index c5641e4..1f4064d 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -1257,6 +1257,8 @@ compute_spill_cost(bi_context *ctx)
+    ralloc_free(mctx);
+ }
+ 
++bool bi_gamma_skip_reduced_ra = true;
++
+ void
+ bi_register_allocate(bi_context *ctx)
+ {
+@@ -1267,6 +1269,8 @@ bi_register_allocate(bi_context *ctx)
+    unsigned max_iters = 2000;
+    /* Number of bytes of memory we've spilled into */
+    unsigned spill_count = ctx->info.tls_size;
++   /* GammaOS: peak SSA register demand, 0 when not computed. */
++   unsigned gamma_demand = 0;
+ 
+    if (ctx->arch >= 9)
+       va_lower_split_64bit(ctx);
+@@ -1286,6 +1290,7 @@ bi_register_allocate(bi_context *ctx)
+          bi_print_shader(ctx, stderr);
+       }
+       unsigned register_demand = bi_calc_register_demand(ctx);
++      gamma_demand = register_demand;
+       if (register_demand > regs_to_use) {
+          /* spill registers if we can */
+          if (ctx->inputs->is_blend)
+@@ -1314,8 +1319,12 @@ bi_register_allocate(bi_context *ctx)
+    bi_coalesce_tied(ctx);
+    squeeze_index(ctx);
+ 
+-   /* Try with reduced register pressure to improve thread count */
+-   if (ctx->arch >= 7) {
++   /* Try with reduced register pressure to improve thread count.
++    * GammaOS: not when the peak SSA demand (a lower bound of what the
++    * allocation needs) is already above the reduced file: that attempt
++    * cannot succeed and costs a whole allocation on the largest shaders. */
++   if (ctx->arch >= 7 &&
++       !(bi_gamma_skip_reduced_ra && gamma_demand > BI_MAX_REGS / 2)) {
+       l = bi_allocate_registers(ctx, &success, false);
+ 
+       if (success) {
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index 58c8333..47948a8 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -231,13 +231,24 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+    return bytes <= combined_align;
+ }
+ 
++
++/* GammaOS compile-time counters (azcold investigation): rounds and time of
++ * each optimisation loop call of the current thread's compile, read and reset
++ * by the driver around each stage compile. */
++#include "util/os_time.h"
++__thread struct bi_gamma_ctime bi_gamma_ctime;
++unsigned bi_gamma_round_cap[4];
+ static void
+ bi_optimize_loop(nir_shader *nir, uint64_t gpu_id, bool allow_copies)
+ {
+    bool progress;
++   const int64_t gamma_t0 = os_time_get_nano();
++   const unsigned gamma_call = MIN2(bi_gamma_ctime.loop_calls, 3u);
++   bi_gamma_ctime.loop_calls++;
+ 
+    do {
+       progress = false;
++      bi_gamma_ctime.rounds[gamma_call]++;
+ 
+       NIR_PASS(progress, nir, nir_split_array_vars, nir_var_function_temp);
+       NIR_PASS(progress, nir, nir_shrink_vec_array_vars, nir_var_function_temp);
+@@ -301,7 +312,9 @@ bi_optimize_loop(nir_shader *nir, uint64_t gpu_id, bool allow_copies)
+       NIR_PASS(progress, nir, nir_opt_loop_unroll);
+       NIR_PASS(progress, nir, nir_opt_remove_phis);
+       NIR_PASS(progress, nir, nir_opt_undef);
+-   } while (progress);
++   } while (progress && (!bi_gamma_round_cap[gamma_call] ||
++                         bi_gamma_ctime.rounds[gamma_call] < bi_gamma_round_cap[gamma_call]));
++   bi_gamma_ctime.loop_ns[gamma_call] += os_time_get_nano() - gamma_t0;
+ 
+    NIR_PASS(_, nir, nir_lower_undef_to_zero, NULL);
+ 
+@@ -1469,7 +1482,9 @@ bifrost_compile_shader_nir(nir_shader *nir,
+       bifrost_handle_unified_idvs_shader(nir);
+    }
+ 
++   const int64_t gamma_late0 = os_time_get_nano();
+    bi_optimize_late(nir, inputs->gpu_id, info);
++   bi_gamma_ctime.late_ns += os_time_get_nano() - gamma_late0;
+ 
+    /* Lower constants to scalar but then immediately fold so we get minimum-
+     * width vectors instead of scalars
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.h b/src/panfrost/compiler/bifrost/bifrost_nir.h
+index e26aa8c..53f8a11 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.h
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.h
+@@ -10,3 +10,16 @@
+ bool bifrost_nir_lower_algebraic_late(nir_shader *shader, unsigned gpu_arch,
+                                       bool is_kraid);
+ bool bifrost_nir_opt_boolean_bitwise(nir_shader *shader);
++
++/* GammaOS compile-time counters, see bifrost_nir.c. */
++struct bi_gamma_ctime {
++   unsigned loop_calls;
++   unsigned rounds[4];
++   int64_t loop_ns[4];
++   int64_t late_ns;
++};
++extern __thread struct bi_gamma_ctime bi_gamma_ctime;
++/* Most rounds of each optimisation loop call (0 = until no progress). */
++extern unsigned bi_gamma_round_cap[4];
++/* Skip the reduced register file attempt when it cannot succeed (bi_ra.c). */
++extern bool bi_gamma_skip_reduced_ra;
+-- 
+2.34.1
+

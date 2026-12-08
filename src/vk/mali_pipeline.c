@@ -63,7 +63,10 @@
 #include "util/os_time.h"
 #include "util/simple_mtx.h"
 
+#include <pthread.h>
+
 #include "mali_compiler.h"
+#include "panfrost/compiler/bifrost/bifrost_nir.h"
 #include "mali_measure.h"
 
 /* ---------------------------------------------------------------------- */
@@ -222,6 +225,7 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
 
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(st->info->stage);
    const struct spirv_to_nir_options spirv_options = MALI_PER_ARCH(shader_spirv_options)(&st->rs);
+   const int64_t ct0 = os_time_get_nano();
    VkResult result =
       vk_pipeline_shader_stage_to_nir(&dev->vk, flags, st->info, &spirv_options,
                                       MALI_PER_ARCH(shader_nir_options)(dev, stage), NULL,
@@ -231,7 +235,11 @@ stage_to_nir(struct mali_device *dev, VkPipelineCreateFlags2KHR flags, struct st
                        "the %s stage's SPIR-V was rejected by the SPIR-V front end",
                        mesa_shader_stage_name(stage));
 
+   const int64_t ct1 = os_time_get_nano();
+   mali_ctime.nir_in = mali_nir_instr_count(st->nir);
    MALI_PER_ARCH(shader_preprocess)(dev, st->nir);
+   mali_ctime.to_nir_ns += ct1 - ct0;
+   mali_ctime.preprocess_ns += os_time_get_nano() - ct1;
    return VK_SUCCESS;
 }
 
@@ -275,12 +283,94 @@ stage_dump(const struct stage *st, const struct mali_shader *s)
    snprintf(path, sizeof(path), "%s/index.txt", dir);
    f = fopen(path, "a");
    if (f) {
-      fprintf(f, "%016" PRIx64 " %s bytes=%u regs=%u fau=%u entry=%s\n", key, sname,
-              s->bin_size, s->info.work_reg_count, s->fau.total_count,
-              st->info->pName);
+      const struct mali_ctime *ct = &mali_ctime;
+      uint64_t sh;
+      memcpy(&sh, st->stage_hash, sizeof(sh));
+      const struct bi_gamma_ctime *bt = &bi_gamma_ctime;
+      char line[512];
+      snprintf(line, sizeof(line),
+               "%016" PRIx64 " %s sh=%016" PRIx64 " bytes=%u regs=%u fau=%u entry=%s spv=%zu total_us=%" PRId64
+               " to_nir_us=%" PRId64 " pre_us=%" PRId64 " lower_us=%" PRId64 " post_us=%" PRId64
+               " backend_us=%" PRId64 " late_us=%" PRId64 " loops=%u/%u/%u loop_us=%" PRId64
+               "/%" PRId64 "/%" PRId64 " nir_in=%u nir_backend=%u",
+               key, sname, sh, s->bin_size, s->info.work_reg_count, s->fau.total_count,
+               st->info->pName, size, st->duration_ns / 1000, ct->to_nir_ns / 1000,
+               ct->preprocess_ns / 1000,
+               (st->duration_ns - ct->to_nir_ns - ct->preprocess_ns - ct->postprocess_ns - ct->backend_ns) / 1000,
+               ct->postprocess_ns / 1000,
+               ct->backend_ns / 1000, bt->late_ns / 1000, bt->rounds[0], bt->rounds[1],
+               bt->rounds[2], bt->loop_ns[0] / 1000, bt->loop_ns[1] / 1000,
+               bt->loop_ns[2] / 1000, ct->nir_in, ct->nir_backend);
+      fprintf(f, "%s\n", line);
+      mesa_logi("malisx2 ctime: %s", line);
       fclose(f);
    }
    simple_mtx_unlock(&lock);
+}
+
+/* GammaOS pass timing totals by stage (MALISX2_MEASURE=shaders): written to
+ * <dir>/shaders/passes.txt, heaviest first. */
+struct pass_total {
+   char name[64];
+   int64_t ns;
+   unsigned calls;
+};
+static struct {
+   simple_mtx_t lock;
+   struct pass_total t[2][256];
+   unsigned n[2], compiles[2];
+} pass_totals = { .lock = SIMPLE_MTX_INITIALIZER };
+
+static int
+pass_total_cmp(const void *a, const void *b)
+{
+   const struct pass_total *x = a, *y = b;
+   return x->ns < y->ns ? 1 : x->ns > y->ns ? -1 : 0;
+}
+
+static void
+pass_totals_add(mesa_shader_stage stage)
+{
+   const char *dir = mali_measure_shader_dir();
+   if (!dir || (stage != MESA_SHADER_VERTEX && stage != MESA_SHADER_FRAGMENT))
+      return;
+   const unsigned k = stage == MESA_SHADER_VERTEX ? 0 : 1;
+   simple_mtx_lock(&pass_totals.lock);
+   for (unsigned i = 0; i < NIR_GAMMA_PASSES; i++) {
+      const struct nir_gamma_pass_entry *e = &nir_gamma_passes[i];
+      if (!e->name)
+         continue;
+      unsigned j;
+      for (j = 0; j < pass_totals.n[k]; j++) {
+         if (!strncmp(pass_totals.t[k][j].name, e->name, sizeof(pass_totals.t[k][j].name) - 1))
+            break;
+      }
+      if (j == pass_totals.n[k]) {
+         if (j == ARRAY_SIZE(pass_totals.t[k]))
+            continue;
+         snprintf(pass_totals.t[k][j].name, sizeof(pass_totals.t[k][j].name), "%s", e->name);
+         pass_totals.n[k]++;
+      }
+      pass_totals.t[k][j].ns += e->ns;
+      pass_totals.t[k][j].calls += e->calls;
+   }
+   pass_totals.compiles[k]++;
+   char path[700];
+   snprintf(path, sizeof(path), "%s/passes.txt", dir);
+   FILE *f = fopen(path, "w");
+   if (f) {
+      for (unsigned s2 = 0; s2 < 2; s2++) {
+         struct pass_total sorted[256];
+         memcpy(sorted, pass_totals.t[s2], pass_totals.n[s2] * sizeof(sorted[0]));
+         qsort(sorted, pass_totals.n[s2], sizeof(sorted[0]), pass_total_cmp);
+         fprintf(f, "== %s, %u compiles\n", s2 ? "fs" : "vs", pass_totals.compiles[s2]);
+         for (unsigned i = 0; i < pass_totals.n[s2]; i++)
+            fprintf(f, "%10.1f ms %7u calls  %s\n", sorted[i].ns / 1e6, sorted[i].calls,
+                    sorted[i].name);
+      }
+      fclose(f);
+   }
+   simple_mtx_unlock(&pass_totals.lock);
 }
 
 static VkResult
@@ -291,6 +381,10 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
               const struct pan_varying_layout *vs_varying_layout)
 {
    int64_t start = os_time_get_nano();
+   memset(&mali_ctime, 0, sizeof(mali_ctime));
+   memset(&bi_gamma_ctime, 0, sizeof(bi_gamma_ctime));
+   memset(nir_gamma_passes, 0, sizeof(nir_gamma_passes));
+   nir_gamma_pass_on = mali_measure_shader_dir() != NULL;
 
    VkResult result = stage_to_nir(dev, flags, st);
    if (result != VK_SUCCESS)
@@ -310,7 +404,10 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    if (result != VK_SUCCESS)
       return result;
    p_atomic_inc(&dev->pipeline_stats.shaders_compiled);
+   st->duration_ns = os_time_get_nano() - start;
+   nir_gamma_pass_on = false;
    stage_dump(st, shader);
+   pass_totals_add(shader->stage);
 
    if (cache) {
       struct vk_pipeline_cache_object *obj =
@@ -320,6 +417,95 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
    st->shader = shader;
    st->duration_ns = os_time_get_nano() - start;
    return VK_SUCCESS;
+}
+
+/*
+ * Stages being compiled right now, by key. Pipelines are built on several
+ * threads at once and two of them often need the same new stage (one shader
+ * met with two states, or the same pipeline asked for twice); the second
+ * waits for the first compile and takes its result from the cache instead of
+ * compiling the stage again.
+ */
+#define MALI_COMPILES_IN_FLIGHT 32
+static struct {
+   pthread_mutex_t lock;
+   pthread_cond_t done;
+   bool used[MALI_COMPILES_IN_FLIGHT];
+   blake3_hash keys[MALI_COMPILES_IN_FLIGHT];
+} compiles_in_flight = {
+   .lock = PTHREAD_MUTEX_INITIALIZER,
+   .done = PTHREAD_COND_INITIALIZER,
+};
+
+/* True when this thread now compiles the key (its slot in *slot, -1 when the
+ * table is full and the compile goes ahead unregistered); false when another
+ * thread was compiling it and has finished, so the cache has it now. */
+static bool
+compile_claim(const blake3_hash key, int *slot)
+{
+   bool waited = false;
+   *slot = -1;
+   pthread_mutex_lock(&compiles_in_flight.lock);
+   for (;;) {
+      int busy = -1, unused = -1;
+      for (int i = 0; i < MALI_COMPILES_IN_FLIGHT; i++) {
+         if (!compiles_in_flight.used[i]) {
+            if (unused < 0)
+               unused = i;
+         } else if (!memcmp(compiles_in_flight.keys[i], key, sizeof(blake3_hash))) {
+            busy = i;
+         }
+      }
+      if (busy >= 0) {
+         waited = true;
+         pthread_cond_wait(&compiles_in_flight.done, &compiles_in_flight.lock);
+         continue;
+      }
+      if (!waited && unused >= 0) {
+         compiles_in_flight.used[unused] = true;
+         memcpy(compiles_in_flight.keys[unused], key, sizeof(blake3_hash));
+         *slot = unused;
+      }
+      pthread_mutex_unlock(&compiles_in_flight.lock);
+      return !waited;
+   }
+}
+
+static void
+compile_release(int slot)
+{
+   if (slot < 0)
+      return;
+   pthread_mutex_lock(&compiles_in_flight.lock);
+   compiles_in_flight.used[slot] = false;
+   pthread_cond_broadcast(&compiles_in_flight.done);
+   pthread_mutex_unlock(&compiles_in_flight.lock);
+}
+
+/* The stage from the cache, from another thread's compile of the same key,
+ * or compiled here. */
+static VkResult
+stage_get(struct mali_device *dev, struct vk_pipeline_cache *cache,
+          VkPipelineCreateFlags2KHR flags, struct stage *st,
+          const struct vk_pipeline_layout *layout,
+          const struct vk_graphics_pipeline_state *state,
+          const struct pan_varying_layout *vs_varying_layout)
+{
+   if (!cache)
+      return stage_compile(dev, cache, flags, st, layout, state, vs_varying_layout);
+   int slot;
+   while (!compile_claim(st->key, &slot)) {
+      if (stage_lookup(dev, cache, st))
+         return VK_SUCCESS;
+   }
+   /* Finished by another thread between the first lookup and the claim. */
+   if (stage_lookup(dev, cache, st)) {
+      compile_release(slot);
+      return VK_SUCCESS;
+   }
+   VkResult result = stage_compile(dev, cache, flags, st, layout, state, vs_varying_layout);
+   compile_release(slot);
+   return result;
 }
 
 static void
@@ -710,36 +896,45 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
    _mesa_blake3_final(&h, vs->key);
 
-   if (fs) {
-      _mesa_blake3_init(&h);
-      _mesa_blake3_update(&h, "fs", 2);
-      _mesa_blake3_update(&h, fs->stage_hash, sizeof(fs->stage_hash));
-      hash_layout(&h, layout);
-      _mesa_blake3_update(&h, vs->stage_hash, sizeof(vs->stage_hash));
-      hash_fs_state(&h, dev, &state);
-      _mesa_blake3_final(&h, fs->key);
-   }
-
    stage_lookup(dev, cache, vs);
-   if (fs)
-      stage_lookup(dev, cache, fs);
-
-   if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) &&
-       (!vs->shader || (fs && !fs->shader))) {
+   if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) && !vs->shader) {
       result = VK_PIPELINE_COMPILE_REQUIRED;
       goto out;
    }
-
    if (!vs->shader) {
-      result = stage_compile(dev, cache, flags, vs, layout, &state, NULL);
+      result = stage_get(dev, cache, flags, vs, layout, &state, NULL);
       if (result != VK_SUCCESS)
          goto out;
    }
-   if (fs && !fs->shader) {
-      result = stage_compile(dev, cache, flags, fs, layout, &state,
-                             &vs->shader->info.varyings.formats);
-      if (result != VK_SUCCESS)
+
+   if (fs) {
+      /* The fragment compile reads the vertex stage only through its varying
+       * layout (stage_compile's vs_varying_layout), so the key holds that
+       * layout and not the vertex shader: a fragment shader met with another
+       * vertex shader of the same outputs is the same compile. */
+      struct pan_varying_layout vl;
+      memset(&vl, 0, sizeof(vl));
+      copy_varying_layout(&vl, &vs->shader->info.varyings.formats);
+      _mesa_blake3_init(&h);
+      _mesa_blake3_update(&h, "fs2", 3);
+      _mesa_blake3_update(&h, fs->stage_hash, sizeof(fs->stage_hash));
+      hash_layout(&h, layout);
+      _mesa_blake3_update(&h, &vl, sizeof(vl));
+      hash_fs_state(&h, dev, &state);
+      _mesa_blake3_final(&h, fs->key);
+
+      stage_lookup(dev, cache, fs);
+      if ((flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) &&
+          !fs->shader) {
+         result = VK_PIPELINE_COMPILE_REQUIRED;
          goto out;
+      }
+      if (!fs->shader) {
+         result = stage_get(dev, cache, flags, fs, layout, &state,
+                            &vs->shader->info.varyings.formats);
+         if (result != VK_SUCCESS)
+            goto out;
+      }
    }
 #if PAN_ARCH < 9
    if (!fs && vs_writes_clip_distances(vs->shader)) {

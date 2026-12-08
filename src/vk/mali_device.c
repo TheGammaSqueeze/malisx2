@@ -12,6 +12,16 @@
 #include "mali_vk.h"
 
 #include <time.h>
+#include <stdio.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#else
+#define PROP_VALUE_MAX 92
+#endif
+
+#include "panfrost/compiler/bifrost/bifrost_nir.h"
+#include "panfrost/compiler/bifrost/bi_debug.h"
+#include <stdlib.h>
 
 #include "vk_alloc.h"
 #include "vk_util.h"
@@ -236,6 +246,33 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    /* Checks the extension names and the requested features against what
     * the physical device reports (VK_ERROR_EXTENSION_NOT_PRESENT /
     * VK_ERROR_FEATURE_NOT_PRESENT). */
+   /* GammaOS (azcold investigation): debug.malisx2.opt_rounds=a,b,c caps the
+    * rounds of the compiler's three optimisation loops (0 = no cap). */
+   {
+      char v[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.opt_rounds", v);
+#endif
+      /* Default 2/1/1: the later rounds left every shader of Super Mario 3D Land
+       * byte for byte the same (azcold bench c_2_1_1 against c_0_0_0). */
+      unsigned c[3] = {2, 1, 1};
+      if (v[0])
+         sscanf(v, "%u,%u,%u", &c[0], &c[1], &c[2]);
+      for (unsigned i = 0; i < 3; i++)
+         bi_gamma_round_cap[i] = c[i];
+      if (v[0])
+         mesa_logi("malisx2: optimisation loop rounds capped at %u/%u/%u", c[0], c[1], c[2]);
+      char r[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.reduced_ra", r);
+#endif
+      bi_gamma_skip_reduced_ra = r[0] != '1';
+      char b[PROP_VALUE_MAX] = "";
+#ifdef __ANDROID__
+      __system_property_get("debug.malisx2.bifrost", b);
+#endif
+      bi_gamma_debug_or = (unsigned)strtoul(b, NULL, 0);
+   }
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch, pCreateInfo, pAllocator);
    if (result != VK_SUCCESS) {
       vk_free2(&instance->vk.alloc, pAllocator, dev);

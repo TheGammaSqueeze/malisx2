@@ -95,4 +95,16 @@ unsigned mali_kraid_guard_refusals(void);
 }
 #endif
 
+
+/* GammaOS compile-time breakdown of the current thread's stage compile
+ * (azcold investigation), filled by mali_pipeline.c and mali_shader.c and
+ * written with each dumped stage (MALISX2_MEASURE=shaders). */
+struct mali_ctime {
+   int64_t to_nir_ns, preprocess_ns, lower_ns, postprocess_ns, backend_ns;
+   unsigned nir_in, nir_backend;
+};
+extern __thread struct mali_ctime mali_ctime;
+struct nir_shader;
+unsigned mali_nir_instr_count(struct nir_shader *nir);
+
 #endif /* MALI_COMPILER_H */

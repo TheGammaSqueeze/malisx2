@@ -1583,6 +1583,7 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
             const struct vk_graphics_pipeline_state *state, struct mali_shader *s)
 {
    struct pan_compile_inputs inputs = *compile_inputs;
+   const int64_t ct0 = os_time_get_nano();
 
    bool hoisted;
    do {
@@ -1593,6 +1594,7 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_shader_alu_pass, drop_trunc_before_f2i,
             nir_metadata_control_flow, NULL);
    pan_postprocess_nir(nir, &inputs, &s->info);
+   mali_ctime.postprocess_ns += os_time_get_nano() - ct0;
 
    struct lower_sysvals_ctx ctx = { .state = state };
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sysvals,
@@ -1611,8 +1613,11 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);
    char why[160];
+   mali_ctime.nir_backend = mali_nir_instr_count(nir);
+   const int64_t ct1 = os_time_get_nano();
    enum mali_compile_status st =
       mali_compile_nir(nir, &inputs, &binary, &s->info, why, sizeof(why));
+   mali_ctime.backend_ns += os_time_get_nano() - ct1;
    if (st != MALI_COMPILE_OK) {
       util_dynarray_fini(&binary);
       return vk_errorf(dev, VK_ERROR_INVALID_SHADER_NV, "%s shader: %s",

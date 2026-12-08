@@ -337,3 +337,18 @@ mali_compile_status_string(enum mali_compile_status status)
    }
    return "unknown";
 }
+
+__thread struct mali_ctime mali_ctime;
+
+unsigned
+mali_nir_instr_count(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            n++;
+      }
+   }
+   return n;
+}
