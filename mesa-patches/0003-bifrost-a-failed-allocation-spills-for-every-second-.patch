@@ -1,0 +1,167 @@
+From 5a1fc81ea7d2963cb372f8da93b9580e1aaa7e22 Mon Sep 17 00:00:00 2001
+From: TheGammaSqueeze <thegammasqueeze@gmail.com>
+Date: Tue, 8 Dec 2026 17:51:30 +0000
+Subject: [PATCH] bifrost: a failed allocation spills for every second node
+ that did not fit
+
+A failed attempt on the largest 3DS vertex shaders leaves dozens of nodes
+without a register, and most of them name the same value as the best one
+to spill, so only two or three values were spilled per attempt. Every
+second failed node now gets a spill of its own, the best value not picked
+yet. The interference scan steps over zero words of the live array.
+
+Luigi's Mansion Dark Moon vertex shaders on an A55: 19 attempts to 7,
+about 6 s to 3 s a shader (16 s before the phi change), 40 KB of code.
+---
+ src/panfrost/compiler/bifrost/bi_ra.c       | 66 ++++++++++++++-------
+ src/panfrost/compiler/bifrost/bifrost_nir.h |  5 +-
+ 2 files changed, 46 insertions(+), 25 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index b9b0b71..0782ab9 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -42,8 +42,9 @@ struct lcra_state {
+    unsigned failed_count;
+ };
+ 
+-/* GammaOS: set to false to spill one value per failed attempt, as before. */
+-bool bi_gamma_ra_batch = true;
++/* GammaOS: after a failed attempt every Nth node that did not fit gets a spill
++ * of its own. 0 spills one value per attempt, as before. */
++unsigned bi_gamma_ra_batch = 2;
+ 
+ /* This module is an implementation of "Linearly Constrained
+  * Register Allocation". The paper is available in PDF form
+@@ -413,7 +414,22 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+ 
+          l->affinity[node] &= affinity;
+ 
++         /* GammaOS: the write mask does not change across the scan, and the
++          * live array is mostly zero (a few dozen live nodes among thousands),
++          * so whole zero words are stepped over. */
++         const unsigned dest_mask = bi_writemask(ins, d);
++
+          for (unsigned i = 0; i < node_count; ++i) {
++            if ((i & 7) == 0 && i + 8 <= node_count) {
++               uint64_t word;
++
++               memcpy(&word, live + i, sizeof(word));
++               if (!word) {
++                  i += 7;
++                  continue;
++               }
++            }
++
+             uint8_t r = live[i];
+ 
+             /* Nodes only interfere if they occupy
+@@ -430,7 +446,7 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
+             }
+ 
+             if (r) {
+-               lcra_add_node_interference(l, node, bi_writemask(ins, d), i, r);
++               lcra_add_node_interference(l, node, dest_mask, i, r);
+             }
+          }
+ 
+@@ -684,8 +700,11 @@ bi_rewrite_index_src_single(bi_instr *ins, bi_index old, bi_index new)
+ 
+ /* If register allocation fails, find the best spill node */
+ 
++/* GammaOS: taken, when not NULL, marks values already picked in this attempt;
++ * they are passed over like the ones that may not be spilled. */
+ static signed
+-bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
++bi_choose_spill_node(bi_context *ctx, struct lcra_state *l,
++                     const BITSET_WORD *taken)
+ {
+    /* Pick a node satisfying bi_spill_register's preconditions */
+    BITSET_WORD *no_spill = BITSET_CALLOC(l->node_count);
+@@ -707,6 +726,11 @@ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
+       }
+    }
+ 
++   if (taken) {
++      for (unsigned w = 0; w < BITSET_WORDS(l->node_count); ++w)
++         no_spill[w] |= taken[w];
++   }
++
+    unsigned best_benefit = 0;
+    signed best_node = -1;
+ 
+@@ -1487,22 +1511,23 @@ bi_register_allocate(bi_context *ctx)
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+-         /* GammaOS: one value is spilled for each node that did not fit,
+-          * all chosen before the first spill changes the program. Spilling one value per
+-          * attempt took about a hundred attempts (16 s on an A55) for the
+-          * largest 3DS vertex shaders. */
+-         /* GammaOS: one value is spilled for each node that did not fit,
+-          * all of them chosen before the first spill changes the program.
+-          * A node whose best value to spill is already chosen waits for the
+-          * next attempt. One spill per attempt cost the largest 3DS vertex
+-          * shaders twice the attempts, each a whole allocation. */
++         /* GammaOS: a failed attempt reports every node that did not fit,
++          * dozens at once on the largest 3DS vertex shaders, and most of
++          * them name the same value as the best one to spill. Every
++          * bi_gamma_ra_batch-th of them gets a spill of its own, the best
++          * value not picked yet, all chosen before the first spill changes
++          * the program. One spill per attempt took those shaders about
++          * twenty attempts, each a whole allocation. Measured on Luigi's
++          * Mansion Dark Moon: every third 9 attempts and 39.3 KB of code a
++          * shader, every second 7 and 40.0 KB, every one 3 and 41.8 KB. */
+          signed chosen[LCRA_MAX_FAILED];
+          unsigned points[LCRA_MAX_FAILED];
+          unsigned chosen_count = 0;
++         BITSET_WORD *taken = BITSET_CALLOC(l->node_count);
+ 
+-         for (unsigned f = 0; f < l->failed_count; ++f) {
++         for (unsigned f = 0; f < l->failed_count; f += MAX2(bi_gamma_ra_batch, 1u)) {
+             l->spill_node = l->failed[f];
+-            signed spill_node = bi_choose_spill_node(ctx, l);
++            signed spill_node = bi_choose_spill_node(ctx, l, taken);
+ 
+             if (spill_node == -1) {
+                if (f == 0)
+@@ -1510,18 +1535,13 @@ bi_register_allocate(bi_context *ctx)
+                continue;
+             }
+ 
+-            bool repeated = false;
+-
+-            for (unsigned c = 0; c < chosen_count && !repeated; ++c)
+-               repeated = chosen[c] == spill_node;
+-
+-            if (repeated)
+-               continue;
+-
++            BITSET_SET(taken, spill_node);
+             chosen[chosen_count] = spill_node;
+             points[chosen_count++] = l->failed[f];
+          }
+ 
++         free(taken);
++
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.h b/src/panfrost/compiler/bifrost/bifrost_nir.h
+index 998c3ba..45398bf 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.h
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.h
+@@ -32,7 +32,8 @@ extern bool bi_gamma_skip_reduced_ra;
+ /* Registers the SSA spiller leaves in use when a shader needs more than the
+  * file holds (bi_ra.c). */
+ extern unsigned bi_gamma_spill_target;
+-/* Spill a value for every node a failed allocation attempt could not place. */
+-extern bool bi_gamma_ra_batch;
++/* Every Nth node a failed allocation attempt could not place gets a spill of
++ * its own, 0 for one spill per attempt. */
++extern unsigned bi_gamma_ra_batch;
+ /* Copy phis kept in memory slot to slot when leaving SSA (bi_ra.c). */
+ extern bool bi_gamma_direct_mem_phi;
+-- 
+2.34.1
+

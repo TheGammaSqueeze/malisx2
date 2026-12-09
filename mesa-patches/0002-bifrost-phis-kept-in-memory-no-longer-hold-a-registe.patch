@@ -1,0 +1,383 @@
+From 44ddb404e991e429698559cb140ea85a171b1a80 Mon Sep 17 00:00:00 2001
+From: TheGammaSqueeze <thegammasqueeze@gmail.com>
+Date: Tue, 8 Dec 2026 17:31:01 +0000
+Subject: [PATCH] bifrost: phis kept in memory no longer hold a register each
+ across the edge
+
+Leaving SSA gave every phi a register, loaded in each predecessor and read
+in the phi's block, also for the phis the spiller had put in memory. One
+merge of the largest 3DS vertex shaders (Luigi's Mansion Dark Moon) has 71
+of them, so the allocator started 20 registers over the file and spilled
+its way back one value per attempt: 88 to 109 attempts and 15 to 17 s per
+shader on an A55.
+
+- A phi in memory is copied slot to slot at the end of each predecessor,
+  through a register that dies at once. A phi whose slot a later phi of
+  the block reads keeps the old path.
+- A failed attempt goes on solving and spills one value for each node that
+  did not fit.
+- The solver works out the registers a node cannot take in one pass over
+  its row. Same result as before.
+- Counters for the measurement index: allocation time, attempts, values,
+  peak demand.
+
+Now 19 attempts and about 6 s for the same shaders, 38 KB of code each
+instead of 45 KB. debug switches: bi_gamma_direct_mem_phi,
+bi_gamma_ra_batch, bi_gamma_spill_target.
+---
+ src/panfrost/compiler/bifrost/bi_ra.c       | 218 ++++++++++++++++++--
+ src/panfrost/compiler/bifrost/bifrost_nir.h |  13 ++
+ 2 files changed, 212 insertions(+), 19 deletions(-)
+
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index 1f4064d..b9b0b71 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -9,6 +9,10 @@
+ #include "compiler.h"
+ #include "nodearray.h"
+ #include "valhall.h"
++#include "bifrost_nir.h"
++#include "util/os_time.h"
++
++#define LCRA_MAX_FAILED 64
+ 
+ struct lcra_state {
+    unsigned node_count;
+@@ -31,8 +35,16 @@ struct lcra_state {
+ 
+    /** Node which caused register allocation to fail */
+    unsigned spill_node;
++
++   /* GammaOS: every node the solver found no register for in this attempt,
++    * in solving order. The first one is spill_node. */
++   unsigned failed[LCRA_MAX_FAILED];
++   unsigned failed_count;
+ };
+ 
++/* GammaOS: set to false to spill one value per failed attempt, as before. */
++bool bi_gamma_ra_batch = true;
++
+ /* This module is an implementation of "Linearly Constrained
+  * Register Allocation". The paper is available in PDF form
+  * (https://people.collabora.com/~alyssa/LCRA.pdf) as well as Markdown+LaTeX
+@@ -141,6 +153,53 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
+    return true;
+ }
+ 
++/* GammaOS: the registers node i cannot take given the nodes solved so far, as
++ * a bit per register. One pass over the node's row; testing each candidate
++ * register against the whole row took a row pass per register, most of the
++ * time of an allocation on the largest 3DS vertex shaders. */
++static inline uint64_t
++lcra_blocked_by(nodearray_value constraint, unsigned solution)
++{
++   uint64_t blocked = 0;
++
++   /* Bit (d + 7) of the constraint forbids register solution + d. */
++   u_foreach_bit(b, constraint) {
++      signed r = (signed)solution + (signed)b - 7;
++
++      if (r >= 0 && r < 64)
++         blocked |= BITFIELD64_BIT(r);
++   }
++
++   return blocked;
++}
++
++static uint64_t
++lcra_blocked_registers(struct lcra_state *l, unsigned *solutions, unsigned i)
++{
++   uint64_t blocked = 0;
++
++   if (nodearray_is_sparse(&l->linear[i])) {
++      nodearray_sparse_foreach(&l->linear[i], elem) {
++         unsigned j = nodearray_sparse_key(elem);
++         nodearray_value constraint = nodearray_sparse_value(elem);
++
++         if (solutions[j] != ~0 && constraint)
++            blocked |= lcra_blocked_by(constraint, solutions[j]);
++      }
++
++      return blocked;
++   }
++
++   nodearray_value *row = l->linear[i].dense;
++
++   for (unsigned j = 0; j < l->node_count; ++j) {
++      if (row[j] && solutions[j] != ~0)
++         blocked |= lcra_blocked_by(row[j], solutions[j]);
++   }
++
++   return blocked;
++}
++
+ static bool
+ lcra_solve(struct lcra_state *l)
+ {
+@@ -150,24 +209,30 @@ lcra_solve(struct lcra_state *l)
+       if (l->affinity[step] == 0)
+          continue;
+ 
+-      bool succ = false;
++      /* The lowest register the node may take, as before. */
++      const uint64_t open_regs =
++         l->affinity[step] & ~lcra_blocked_registers(l, l->solutions, step);
++      const bool succ = open_regs != 0;
+ 
+-      u_foreach_bit64(r, l->affinity[step]) {
+-         l->solutions[step] = r;
++      if (succ)
++         l->solutions[step] = ffsll(open_regs) - 1;
+ 
+-         if (lcra_test_linear(l, l->solutions, step)) {
+-            succ = true;
+-            break;
+-         }
+-      }
+-
+-      /* Out of registers - prepare to spill */
++      /* Out of registers - prepare to spill. GammaOS: the solve goes on
++       * without this node, so that one attempt reports every node that does
++       * not fit and not only the first. */
+       if (!succ) {
+-         l->spill_node = step;
+-         return false;
++         l->solutions[step] = ~0;
++         if (l->failed_count == 0)
++            l->spill_node = step;
++         l->failed[l->failed_count++] = step;
++         if (!bi_gamma_ra_batch || l->failed_count == LCRA_MAX_FAILED)
++            return false;
+       }
+    }
+ 
++   if (l->failed_count)
++      return false;
++
+    return true;
+ }
+ 
+@@ -1019,6 +1084,9 @@ bi_mov_words_to(bi_builder *b, bi_index dst, bi_index src, unsigned words)
+  * coalesce implicitly with biased colouring in a tree scan allocator. For now,
+  * this should be good enough for LCRA.
+  */
++/* GammaOS: set to false for the old lowering of phis kept in memory. */
++bool bi_gamma_direct_mem_phi = true;
++
+ static unsigned
+ bi_out_of_ssa(bi_context *ctx)
+ {
+@@ -1035,6 +1103,77 @@ bi_out_of_ssa(bi_context *ctx)
+          unsigned words = I->table ? I->table : 1;
+          assert(words >= 1 && words <= 4);
+ 
++         /* GammaOS: a phi the spiller left in memory is copied slot to slot
++          * at the end of each predecessor, through a register that dies at
++          * once. Going through one register per phi, loaded in the
++          * predecessor and stored in this block, kept every such register
++          * live across the edge: 71 at one merge of the largest 3DS vertex
++          * shaders, none of them counted by the spiller, and the allocator
++          * then needed about a hundred attempts to spill its way back under
++          * the file size.
++          *
++          * The copies of one edge run one after another in phi order, so a
++          * phi whose slot a later phi of this block reads keeps the old path:
++          * its slot must hold the old value until that later copy has run. */
++         if (bi_gamma_direct_mem_phi && I->dest[0].memory) {
++            const unsigned dest_lo = I->dest[0].value;
++            const unsigned dest_hi = dest_lo + words * 4;
++            bool read_by_other = false;
++
++            for (bi_instr *other = bi_next_op(I);
++                 &other->link != &block->instructions &&
++                 other->op == BI_OPCODE_PHI;
++                 other = bi_next_op(other)) {
++               const unsigned other_words = other->table ? other->table : 1;
++
++               bi_foreach_src(other, s) {
++                  if (!other->src[s].memory)
++                     continue;
++
++                  const unsigned lo = other->src[s].value;
++
++                  if (lo < dest_hi && dest_lo < lo + other_words * 4)
++                     read_by_other = true;
++               }
++            }
++
++            if (!read_by_other) {
++               bi_foreach_predecessor(block, pred) {
++                  bi_builder b =
++                     bi_init_builder(ctx, bi_after_block_logical(*pred));
++                  unsigned i = bi_predecessor_index(block, *pred);
++                  bi_index tmp = bi_temp(ctx);
++
++                  assert(!I->src[i].abs);
++                  assert(!I->src[i].neg);
++                  assert(I->src[i].swizzle == BI_SWIZZLE_H01);
++
++                  if (I->src[i].memory) {
++                     /* The slot already holds the value. */
++                     if (I->src[i].value == dest_lo)
++                        continue;
++
++                     bi_load_tl(&b, words * 32, tmp, I->src[i].value);
++                  } else if (ctx->arch >= 9 &&
++                             I->src[i].type == BI_INDEX_CONSTANT) {
++                     for (unsigned w = 0; w < words; ++w) {
++                        bi_index word_tmp = tmp;
++                        word_tmp.offset += w;
++                        bi_iadd_imm_i32_to(&b, word_tmp, zero,
++                                           w == 0 ? I->src[i].value : 0);
++                     }
++                  } else {
++                     bi_mov_words_to(&b, tmp, I->src[i], words);
++                  }
++
++                  bi_store_tl(&b, words * 32, tmp, dest_lo);
++               }
++
++               bi_remove_instruction(I);
++               continue;
++            }
++         }
++
+          /* Assign a register for the phi */
+          bi_index reg = bi_temp(ctx);
+          assert(reg.value >= first_reg);
+@@ -1258,12 +1397,14 @@ compute_spill_cost(bi_context *ctx)
+ }
+ 
+ bool bi_gamma_skip_reduced_ra = true;
++unsigned bi_gamma_spill_target = BI_MAX_REGS;
+ 
+ void
+ bi_register_allocate(bi_context *ctx)
+ {
+    struct lcra_state *l = NULL;
+    bool success = false;
++   const int64_t gamma_ra_t0 = os_time_get_nano();
+ 
+    unsigned iter_count = 0;
+    unsigned max_iters = 2000;
+@@ -1296,7 +1437,9 @@ bi_register_allocate(bi_context *ctx)
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         bi_spill_ssa(ctx, regs_to_use);
++         /* GammaOS: bi_gamma_spill_target is a test knob, the file size by
++          * default. */
++         bi_spill_ssa(ctx, MIN2(regs_to_use, MAX2(bi_gamma_spill_target, 16u)));
+          spill_count += bi_lower_spill(ctx, spill_count);
+ 
+          /* By default, we use packed TLS addressing on Valhall.
+@@ -1326,6 +1469,7 @@ bi_register_allocate(bi_context *ctx)
+    if (ctx->arch >= 7 &&
+        !(bi_gamma_skip_reduced_ra && gamma_demand > BI_MAX_REGS / 2)) {
+       l = bi_allocate_registers(ctx, &success, false);
++      bi_gamma_ctime.ra_attempts++;
+ 
+       if (success) {
+          ctx->info.work_reg_count = 32;
+@@ -1338,21 +1482,54 @@ bi_register_allocate(bi_context *ctx)
+    /* Otherwise, use the register file and spill until we succeed */
+    while (!success && ((iter_count++) < max_iters)) {
+       l = bi_allocate_registers(ctx, &success, true);
++      bi_gamma_ctime.ra_attempts++;
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+-         signed spill_node = bi_choose_spill_node(ctx, l);
++         /* GammaOS: one value is spilled for each node that did not fit,
++          * all chosen before the first spill changes the program. Spilling one value per
++          * attempt took about a hundred attempts (16 s on an A55) for the
++          * largest 3DS vertex shaders. */
++         /* GammaOS: one value is spilled for each node that did not fit,
++          * all of them chosen before the first spill changes the program.
++          * A node whose best value to spill is already chosen waits for the
++          * next attempt. One spill per attempt cost the largest 3DS vertex
++          * shaders twice the attempts, each a whole allocation. */
++         signed chosen[LCRA_MAX_FAILED];
++         unsigned points[LCRA_MAX_FAILED];
++         unsigned chosen_count = 0;
++
++         for (unsigned f = 0; f < l->failed_count; ++f) {
++            l->spill_node = l->failed[f];
++            signed spill_node = bi_choose_spill_node(ctx, l);
++
++            if (spill_node == -1) {
++               if (f == 0)
++                  UNREACHABLE("Failed to choose spill node\n");
++               continue;
++            }
+ 
+-         if (spill_node == -1)
+-            UNREACHABLE("Failed to choose spill node\n");
++            bool repeated = false;
++
++            for (unsigned c = 0; c < chosen_count && !repeated; ++c)
++               repeated = chosen[c] == spill_node;
++
++            if (repeated)
++               continue;
++
++            chosen[chosen_count] = spill_node;
++            points[chosen_count++] = l->failed[f];
++         }
+ 
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         spill_count =
+-            bi_spill_register(ctx, bi_get_index(spill_node), spill_count,
+-                              bi_get_index(l->spill_node));
++         for (unsigned c = 0; c < chosen_count; ++c) {
++            spill_count =
++               bi_spill_register(ctx, bi_get_index(chosen[c]), spill_count,
++                                 bi_get_index(points[c]));
++         }
+ 
+          lcra_free(l);
+          l = NULL;
+@@ -1364,6 +1541,9 @@ bi_register_allocate(bi_context *ctx)
+    }
+ 
+    compute_spill_cost(ctx);
++   bi_gamma_ctime.ra_nodes = ctx->ssa_alloc;
++   bi_gamma_ctime.ra_demand = gamma_demand;
++   bi_gamma_ctime.ra_ns += os_time_get_nano() - gamma_ra_t0;
+ 
+    assert(success);
+    assert(l != NULL);
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.h b/src/panfrost/compiler/bifrost/bifrost_nir.h
+index 53f8a11..998c3ba 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.h
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.h
+@@ -17,9 +17,22 @@ struct bi_gamma_ctime {
+    unsigned rounds[4];
+    int64_t loop_ns[4];
+    int64_t late_ns;
++   /* Register allocation: whole time, allocation attempts, SSA values at the
++    * last attempt, peak register demand before any spilling. */
++   int64_t ra_ns;
++   unsigned ra_attempts;
++   unsigned ra_nodes;
++   unsigned ra_demand;
+ };
+ extern __thread struct bi_gamma_ctime bi_gamma_ctime;
+ /* Most rounds of each optimisation loop call (0 = until no progress). */
+ extern unsigned bi_gamma_round_cap[4];
+ /* Skip the reduced register file attempt when it cannot succeed (bi_ra.c). */
+ extern bool bi_gamma_skip_reduced_ra;
++/* Registers the SSA spiller leaves in use when a shader needs more than the
++ * file holds (bi_ra.c). */
++extern unsigned bi_gamma_spill_target;
++/* Spill a value for every node a failed allocation attempt could not place. */
++extern bool bi_gamma_ra_batch;
++/* Copy phis kept in memory slot to slot when leaving SSA (bi_ra.c). */
++extern bool bi_gamma_direct_mem_phi;
+-- 
+2.34.1
+

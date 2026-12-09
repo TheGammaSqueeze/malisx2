@@ -22,6 +22,14 @@ this repository's `mesa-glue/` builds the parts the driver needs.
     git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git <mesa_commit>
     git -C mesa checkout FETCH_HEAD
 
+This branch then needs the changes in `mesa-patches/` on top (the Bifrost
+compile time work for the Mali-G52), applied in order:
+
+    git -C mesa am ../mesa-patches/*.patch
+
+`meson setup` warns that `mesa/` is not at the pinned commit afterwards;
+that is expected here.
+
 Host (Linux):
 
     meson setup build
