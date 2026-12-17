@@ -609,6 +609,16 @@ MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_get,
 MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_quad_get,
                    (struct mali_cmd_buffer *cmd, unsigned elem_log2));
 
+/*
+ * The raw copy between two u-interleaved surfaces (tile shift 4 on both
+ * sides), one invocation per aligned 4x4 (eight false) or 8x8 (eight true)
+ * group of blocks of 1 to 16 bytes, moved as 16-byte pieces (the group is
+ * contiguous on both sides). width and height in the push are in groups;
+ * all four offsets must be multiples of the group side.
+ */
+MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_group_get,
+                   (struct mali_cmd_buffer *cmd, unsigned elem_log2, bool eight));
+
 #if !defined(PAN_ARCH) || PAN_ARCH >= 9
 /* The same copy with the source read through texture 0 (a 2D array of the
  * copied layers, in the uint format of the block size) at (src_x + x,

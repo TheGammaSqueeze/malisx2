@@ -1,0 +1,45 @@
+From beb8d7501fd383d84845cd11007fed3bb10904eb Mon Sep 17 00:00:00 2001
+From: TheGammaSqueeze <thegammasqueeze@gmail.com>
+Date: Thu, 17 Dec 2026 14:39:09 +0000
+Subject: [PATCH] panfrost: v7 renders and samples A1B5G5R5_UNORM
+
+Vulkan's R5G5B5A1_UNORM_PACK16 (red in bits 15..11, alpha in bit 0) is
+PIPE_FORMAT_A1B5G5R5_UNORM, which had no entry, so the Mali-G52 driver
+offered the format for nothing and a 3DS emulator kept its RGB5A1 render
+targets and textures in RGBA8 with 8-bit alpha. The hardware has both
+halves: the A1 BGR5 texture format and the A1B5G5R5 writeback format,
+blended in the tile buffer as RGB5A1. Measured on the Mali-G52 with
+clears, render pass clears, blits in and out and buffer copies: every
+channel and the 1-bit alpha land where Vulkan puts them (the render
+target swizzle is set by the driver, see malisx2 mali_fb.c).
+---
+ src/panfrost/lib/pan_format.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/panfrost/lib/pan_format.c b/src/panfrost/lib/pan_format.c
+index 039f096..bb4da73 100644
+--- a/src/panfrost/lib/pan_format.c
++++ b/src/panfrost/lib/pan_format.c
+@@ -113,6 +113,9 @@ const struct pan_blendable_format
+       BFMT(B5G5R5A1_UNORM, R5G5B5A1),
+       BFMT(R5G5B5A1_UNORM, R5G5B5A1),
+       BFMT(B5G5R5X1_UNORM, R5G5B5A1),
++      /* Vulkan's R5G5B5A1_UNORM_PACK16 (alpha in bit 0): blended in the
++       * tile buffer as RGB5A1, written back in the A1B5G5R5 layout. */
++      BFMT2(A1B5G5R5_UNORM, R5G5B5A1, A1B5G5R5, 0),
+ 
+ #if PAN_ARCH >= 9
+       BFMT_FLOAT(R16_FLOAT, R16F),
+@@ -332,6 +335,9 @@ const struct pan_format GENX(pan_pipe_format)[PIPE_FORMAT_COUNT] = {
+    FMT(B5G5R5X1_UNORM,          RGB5_A1_UNORM,   BGR1, L, VT__IB),
+    FMT(R5G5B5A1_UNORM,          RGB5_A1_UNORM,   RGBA, L, VTR_IB),
+    FMT(B5G5R5A1_UNORM,          RGB5_A1_UNORM,   BGRA, L, VTR_IB),
++#if PAN_ARCH >= 6 && PAN_ARCH < 9
++   FMT(A1B5G5R5_UNORM,          A1_BGR5_UNORM,   RGBA, L, VTR___),
++#endif
+    FMT(R10G10B10X2_UNORM,       RGB10_A2_UNORM,  RGB1, L, VTR_IB),
+    FMT(B10G10R10X2_UNORM,       RGB10_A2_UNORM,  BGR1, L, VTR_IB),
+    FMT(R10G10B10A2_UNORM,       RGB10_A2_UNORM,  RGBA, L, VTR_IB),
+-- 
+2.34.1
+

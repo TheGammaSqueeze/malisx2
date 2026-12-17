@@ -101,9 +101,15 @@ rt_formats(enum pipe_format f, uint32_t *writeback, uint32_t *internal, uint32_t
    if (bf->internal) {
       *internal = bf->internal;
       *writeback = bf->writeback;
-      for (unsigned c = 0; c < 4; c++) {
-         if (desc->swizzle[c] < 4)
-            sw[desc->swizzle[c]] = c;
+      /* The A1B5G5R5 writeback format already stores red in bits 15..11
+       * and alpha in bit 0 (Vulkan's R5G5B5A1_UNORM_PACK16) from the tile
+       * buffer's RGBA order: measured on the Mali-G52, the inverse of the
+       * pipe swizzle sent red to bit 0 and alpha to bits 15..11. */
+      if (f != PIPE_FORMAT_A1B5G5R5_UNORM) {
+         for (unsigned c = 0; c < 4; c++) {
+            if (desc->swizzle[c] < 4)
+               sw[desc->swizzle[c]] = c;
+         }
       }
    } else {
       /* Raw formats, the internal size a power of two from RAW8. */
